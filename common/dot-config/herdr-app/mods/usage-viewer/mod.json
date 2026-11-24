@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "Usage & Credits",
+  "overlay": {
+    "kind": "window",
+    "width": 480,
+    "height": 600
+  }
+}
