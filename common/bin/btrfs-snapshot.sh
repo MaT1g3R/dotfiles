@@ -1,9 +1,17 @@
 #!/bin/sh
-set -e
-btrfs subvolume snapshot / "/snapshots/@root-auto-$(date --iso-8601)"
-if [ "$(echo /snapshots/* | wc -w)" -gt 7 ]; then
-    delete="$(echo /snapshots/* | cut -d ' ' -f1)"
-    if [ -n "$delete" ]; then
-        btrfs subvolume delete "$delete"
-    fi
+set -eu
+
+target="/snapshots/@root-auto-$(date +%Y-%m-%d)"
+if [ ! -e "$target" ]; then
+    btrfs subvolume snapshot / "$target"
 fi
+
+set -- /snapshots/@root-auto-*
+if [ "$1" = "/snapshots/@root-auto-*" ]; then
+    exit 0
+fi
+
+while [ "$#" -gt 7 ]; do
+    btrfs subvolume delete "$1"
+    shift
+done
