@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, agents, exec, hc, run, readTextFile, watchFolder, theme, settings, notify } from "herdr";
+import { spaces, panes, focused, agents, exec, hc, run, readTextFile, watchFolder, theme, settings, notify, props } from "herdr";
 
 function location() {
   const space = spaces().find((s) => s.active), f = focused();
@@ -892,30 +892,28 @@ Please address this specific inline review comment in ${filePath}.`;
     const t = theme();
     const approvedCount = this.groups.filter((g) => this.getState(g.id).approved).length;
     const totalGroups = this.groups.length;
+    const bare = props()?.bare === true;
 
     return v_flex()
       .id("review-panel")
       .size_full()
       .min_h(0)
-      .rounded(10)
       .overflow_hidden()
-      .bg(t.background)
-      .border_1()
-      .border_color(t.border)
+      .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .text_color(t.foreground)
       .text_size(13)
       .track_focus(this.handle)
       // Top Bar
       .child(
         h_flex()
-          .h(42)
+          .h(bare ? 32 : 42)
           .flex_none()
           .px(14)
           .gap(8)
           .items_center()
-          .border_b(1)
-          .border_color(t.border)
-          .child(div().font_semibold().child("Review"))
+          .when(bare, (el) => el.text_size(12.5))
+          .when(!bare, (el) => el.border_b(1).border_color(t.border))
+          .child((bare ? div().font_medium() : div().font_semibold()).child("Review"))
           .child(
             div()
               .px(6)
