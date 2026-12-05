@@ -1,6 +1,6 @@
-import { View, div, svg } from "gpui-kit";
+import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, theme, run, window, keys, exec, shared, setShared, openOverlay } from "herdr";
+import { checking, exec, openOverlay, setShared, shared, window } from "herdr";
 
 function miniBar(t, fraction, status) {
   const pct = Math.min(100, Math.max(0, Math.round((fraction ?? 0) * 100)));
@@ -18,13 +18,7 @@ function miniBar(t, fraction, status) {
     .bg(t.background)
     .border_1()
     .border_color(t.border)
-    .child(
-      div()
-        .h_full()
-        .w(`${pct}%`)
-        .rounded(1)
-        .bg(barColor)
-    );
+    .child(div().h_full().w(`${pct}%`).rounded(1).bg(barColor));
 }
 
 function parseAgyJsonGroups(groups) {
@@ -93,7 +87,7 @@ function parseAgyUsage(stdout) {
       if (data.groups) {
         return parseAgyJsonGroups(data.groups);
       }
-    } catch (_) {}
+    } catch {}
   }
 
   const lines = trimmed.split("\n");
@@ -174,16 +168,19 @@ function parseAgyUsage(stdout) {
   };
 }
 
-export default class WorkspaceStatus extends View {
-  init(_props, cx) {
+export class UsageTracker {
+  constructor(cx) {
     this.loading = false;
     this.usage = shared("omp_usage") || null;
     this.geminiUsage = shared("gemini_usage") || null;
-    this.fetchUsage(cx);
-    cx.timer.every(30000, (cx) => this.fetchUsage(cx));
+    if (checking()) return;
+    this.fetch(cx);
+    cx.timer.every(30000, (cx) => {
+      if (window()?.visible) this.fetch(cx);
+    });
   }
 
-  fetchUsage(cx) {
+  fetch(cx) {
     if (this.loading) return;
     this.loading = true;
     cx.notify();
@@ -216,8 +213,8 @@ export default class WorkspaceStatus extends View {
           this.usage = parsed;
           setShared("omp_usage", parsed);
         }
-      } catch (_err) {
-        // Retain cached version on error
+      } catch {
+        // Retain cached usage on transient failures.
       } finally {
         this.loading = false;
         cx.notify();
@@ -225,37 +222,7 @@ export default class WorkspaceStatus extends View {
     });
   }
 
-  hint() {
-    const mac = window()?.platform === "macos";
-    const mod = {
-      cmd: mac ? "⌘" : "Ctrl+",
-      ctrl: mac ? "⌃" : "Ctrl+",
-      shift: mac ? "⇧" : "Shift+",
-      alt: mac ? "⌥" : "Alt+",
-      option: mac ? "⌥" : "Alt+",
-    };
-    const b = keys().find((k) => k.section === "global" && k.action === "app.palette");
-    const parts = b && b.keys.endsWith("--") ? [...b.keys.slice(0, -2).split("-"), "-"] : b?.keys.split("-");
-    const key = parts && parts.map((p) => mod[p.toLowerCase()] ?? p.toUpperCase()).join("");
-    return key ? `${key}  commands` : "commands";
-  }
-
-  render() {
-    const t = theme();
-    const space = spaces().find((s) => s.active);
-    const list = agents();
-    const needs = list.filter((a) => a.status === "blocked").length;
-    const working = list.some((a) => a.status === "working");
-    const statusDotColor = needs > 0 ? t.blocked : working ? t.working : t.dim;
-
-    const label = (icon, text) =>
-      h_flex()
-        .gap(6)
-        .items_center()
-        .child(svg(`mods/workspace-chrome/${icon}.svg`).size(13).text_color(t.dim))
-        .child(div().text_color(t.muted).child(text));
-
-    // Parse usage data from instance or shared state
+  render(t) {
     const usageData = this.usage || shared("omp_usage");
     const reports = usageData?.reports || [];
 
@@ -267,18 +234,20 @@ export default class WorkspaceStatus extends View {
       );
     const deepseekReport = reports.find((r) => r.provider === "deepseek");
 
-    // Extract Gemini limits
     const gemini5h = geminiReport?.limits?.find(
       (l) => l.id?.includes("5h") && l.label?.toLowerCase().includes("gemini")
     );
     const geminiWeekly = geminiReport?.limits?.find(
-      (l) => l.id?.includes("weekly") && (l.label?.toLowerCase() === "gemini" || l.label?.toLowerCase().includes("gemini"))
+      (l) =>
+        l.id?.includes("weekly") &&
+        (l.label?.toLowerCase() === "gemini" || l.label?.toLowerCase().includes("gemini"))
     );
 
-    const gemini5hPct = gemini5h != null ? Math.round((gemini5h.amount?.usedFraction ?? 0) * 100) : null;
-    const geminiWeeklyPct = geminiWeekly != null ? Math.round((geminiWeekly.amount?.usedFraction ?? 0) * 100) : null;
+    const gemini5hPct =
+      gemini5h != null ? Math.round((gemini5h.amount?.usedFraction ?? 0) * 100) : null;
+    const geminiWeeklyPct =
+      geminiWeekly != null ? Math.round((geminiWeekly.amount?.usedFraction ?? 0) * 100) : null;
 
-    // Extract DeepSeek balance
     const balanceLimit =
       deepseekReport?.limits?.find(
         (l) => l.id?.includes("balance") || l.label === "Balance"
@@ -289,141 +258,91 @@ export default class WorkspaceStatus extends View {
         : null;
 
     return h_flex()
-      .size_full()
-      .px(14)
-      .gap(16)
+      .id("usage-tracker-trigger")
+      .h(26)
+      .mr(6)
+      .gap(8)
+      .flex_none()
       .items_center()
-      .bg(t.chrome)
-      .border_t(1)
+      .px(8)
+      .rounded(7)
+      .border_1()
       .border_color(t.border)
-      .text_size(11.8)
-      .text_color(t.muted)
-      .child(
-        label(
-          space?.machine ? "server" : "monitor",
-          space?.machine ?? "This computer"
-        )
-      )
-      .when(Boolean(space?.branch), (el) =>
-        el.child(label("branch", space.branch))
+      .bg(t.surface)
+      .cursor_pointer()
+      .tooltip("Usage & Quotas")
+      .hover((s) => s.bg(t.hover).border_color(t.input))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({
+          mod: "usage-viewer",
+          kind: "window",
+          key: "usage-viewer",
+          width: 480,
+          height: 600,
+        });
+      })
+      .when(this.loading, (el) =>
+        el.child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.dim).spin(900))
       )
       .child(
         h_flex()
-          .gap(6)
+          .gap(5)
           .items_center()
-          .child(div().size(6).rounded(3).bg(statusDotColor))
-          .child(div().text_color(t.muted).child(`${list.length} agents`))
-          .when(needs > 0, (el) =>
+          .child(svg("mods/sheet-tabs-custom/gemini.svg").size(12).text_color(t.accent))
+          .child(div().font_medium().text_size(11.5).text_color(t.foreground).child("Gemini"))
+          .when(gemini5h != null, (el) =>
             el.child(
-              div()
-                .px(5)
-                .py(0.5)
-                .rounded(4)
-                .bg(t.blocked + "26")
-                .font_medium()
-                .text_size(10.5)
-                .text_color(t.blocked)
-                .child(`${needs} needs you`)
+              h_flex()
+                .gap(4)
+                .items_center()
+                .child(div().text_size(10.5).text_color(t.muted).child("5h"))
+                .child(miniBar(t, gemini5h.amount?.usedFraction, gemini5h.status))
+                .child(
+                  div()
+                    .text_size(10.5)
+                    .font_medium()
+                    .text_color(gemini5hPct >= 90 ? t.blocked : t.dim)
+                    .child(`${gemini5hPct}%`)
+                )
             )
           )
+          .when(geminiWeekly != null, (el) =>
+            el.child(
+              h_flex()
+                .gap(4)
+                .items_center()
+                .child(div().text_size(10.5).text_color(t.muted).child("7d"))
+                .child(miniBar(t, geminiWeekly.amount?.usedFraction, geminiWeekly.status))
+                .child(
+                  div()
+                    .text_size(10.5)
+                    .font_medium()
+                    .text_color(geminiWeeklyPct >= 90 ? t.blocked : t.dim)
+                    .child(`${geminiWeeklyPct}%`)
+                )
+            )
+          )
+          .when(gemini5h == null && geminiWeekly == null, (el) =>
+            el.child(div().text_size(10.5).text_color(t.dim).child("…"))
+          )
       )
-      .child(div().flex_1())
-      // Quota & Balance Usage Pill
+      .child(div().w(1).h(12).bg(t.border))
       .child(
         h_flex()
-          .id("usage-tracker-trigger")
-          .h(22)
-          .gap(8)
+          .gap(5)
           .items_center()
-          .px(8)
-          .rounded(4)
-          .border_1()
-          .border_color(t.border)
-          .bg(t.surface)
-          .hover((s) => s.bg(t.hover).border_color(t.input))
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => {
-            cx.stop_propagation();
-            openOverlay({
-              mod: "usage-viewer",
-              kind: "window",
-              key: "usage-viewer",
-              width: 480,
-              height: 600,
-            });
-          })
-          .when(this.loading, (el) =>
-            el.child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.dim).spin(900))
-          )
-          // Gemini Quotas
+          .child(svg("mods/sheet-tabs-custom/deepseek.svg").size(12).text_color(t.accent))
+          .child(div().font_medium().text_size(11.5).text_color(t.foreground).child("DeepSeek"))
           .child(
-            h_flex()
-              .gap(5)
-              .items_center()
-              .child(svg("mods/workspace-status-custom/gemini.svg").size(12).text_color(t.accent))
-              .child(div().font_medium().text_size(11.5).text_color(t.foreground).child("Gemini"))
-              .when(gemini5h != null, (el) =>
-                el.child(
-                  h_flex()
-                    .gap(4)
-                    .items_center()
-                    .child(div().text_size(10.5).text_color(t.muted).child("5h"))
-                    .child(miniBar(t, gemini5h.amount?.usedFraction, gemini5h.status))
-                    .child(
-                      div()
-                        .text_size(10.5)
-                        .font_medium()
-                        .text_color(gemini5hPct >= 90 ? t.blocked : t.dim)
-                        .child(`${gemini5hPct}%`)
-                    )
-                )
-              )
-              .when(geminiWeekly != null, (el) =>
-                el.child(
-                  h_flex()
-                    .gap(4)
-                    .items_center()
-                    .child(div().text_size(10.5).text_color(t.muted).child("7d"))
-                    .child(miniBar(t, geminiWeekly.amount?.usedFraction, geminiWeekly.status))
-                    .child(
-                      div()
-                        .text_size(10.5)
-                        .font_medium()
-                        .text_color(geminiWeeklyPct >= 90 ? t.blocked : t.dim)
-                        .child(`${geminiWeeklyPct}%`)
-                    )
-                )
-              )
-              .when(gemini5h == null && geminiWeekly == null, (el) =>
-                el.child(div().text_size(10.5).text_color(t.dim).child("…"))
-              )
+            div()
+              .text_size(10.5)
+              .font_medium()
+              .text_color(deepseekBalance !== null ? t.muted : t.dim)
+              .child(deepseekBalance !== null ? deepseekBalance : "…")
           )
-          // Vertical 1px Divider
-          .child(div().w(1).h(12).bg(t.border))
-          // DeepSeek Balance
-          .child(
-            h_flex()
-              .gap(5)
-              .items_center()
-              .child(svg("mods/workspace-status-custom/deepseek.svg").size(12).text_color(t.accent))
-              .child(div().font_medium().text_size(11.5).text_color(t.foreground).child("DeepSeek"))
-              .child(
-                div()
-                  .text_size(10.5)
-                  .font_medium()
-                  .text_color(deepseekBalance !== null ? t.muted : t.dim)
-                  .child(deepseekBalance !== null ? deepseekBalance : "…")
-              )
-          )
-          .child(svg("mods/workspace-chrome/chevron-right.svg").size(11).text_color(t.dim))
       )
-      .child(
-        div()
-          .id("palette")
-          .text_color(t.dim)
-          .hover((s) => s.text_color(t.foreground))
-          .on_click(() => run("app.palette"))
-          .child(this.hint())
-      );
+      .child(svg("mods/workspace-chrome/chevron-right.svg").size(11).text_color(t.dim));
   }
 }
