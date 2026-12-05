@@ -1,0 +1,13 @@
+/* Based on codemedic's work (https://gist.github.com/codemedic/f11cc460b8d9544f9afc) */
+QWidget, QTabWidget::pane, QTabWidget::tab-bar {
+    background-color: #383c4a;
+}
+QTabBar::tab {
+    color: #777; 
+    background-color: #2a2e32; /* Pick from current color scheme from System Settings > Color > Modify > Colors > Window Background */
+}
+QTabBar::tab:selected, QTabBar::tab:hover {
+    color: #fcfcfc; /* Pick from current color scheme from System Settings > Color > Modify > Colors > Window Text */
+    background: qlineargradient(x1: 0, y1: 1, x2: 0, y2: 0, stop: 0 #fcfcfc, stop: 0.001 #fcfcfc, stop: 0.07 #2a2e32);
+                                                             /* Same as color         Same as color  Same as background-color*/
+}
