@@ -45,3 +45,6 @@ common/bin/ModUploader-linux-x64.zip
 common/bin/ModUploader.pdb
 common/bin/libsteam_api.so
 common/bin/stream-setup
+linux/dot-local/share/konsole/bookmarks.xml*
+common/dot-config/herdr-app/mods/*/gpui-kit.d.ts
+common/dot-config/herdr-app/mods/*/jsconfig.json

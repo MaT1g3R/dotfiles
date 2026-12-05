@@ -3,12 +3,15 @@
 """
 Dotfiles Installer
 
-Uses the repository directory structure to map files directly to the target environment.
+Uses the repository directory structure to map files and directories directly to the target environment.
 Files under platform folders ('common', 'linux', 'macos') map directly to relative paths in $HOME.
 Files and folders prefixed with 'dot-' (e.g. dot-config/, dot-tmux.conf) map to their hidden
 equivalent in $HOME (e.g. .config/, .tmux.conf).
+Directories containing a '.dirlink' marker file are symlinked as a whole directory instead of
+linking individual files inside them.
 
-Preference: Hard link with automatic fallback to symlink.
+Preference: Directory symlinks for '.dirlink' directories; hard links (with fallback to symlinks)
+for individual files.
 Dependencies: Python 3 Standard Library only.
 
 MIT License
@@ -16,7 +19,7 @@ Copyright (c) 2017-2026 MaT1g3R & contributors
 """
 
 import argparse
-import errno
+import filecmp
 import os
 import platform
 import shutil
@@ -30,9 +33,12 @@ from typing import Dict, List, Optional, Set, Tuple
 HERE = Path(__file__).resolve().parent
 HOME = Path.home()
 
+DIRLINK_MARKER = ".dirlink"
+
 # Files and directory names to ignore during discovery
 IGNORED_NAMES: Set[str] = {
     ".DS_Store",
+    ".dirlink",
     ".git",
     ".gitignore",
     ".gitkeep",
@@ -83,28 +89,78 @@ def map_dest_rel_path(rel_path: Path) -> Path:
     return Path(*new_parts)
 
 
-def discover_files(platform_dir: Path) -> List[Tuple[Path, Path, Path]]:
+def get_git_ignored(paths: List[Path]) -> Set[Path]:
+    """Return the subset of paths ignored by git, or an empty set if unavailable."""
+    if not paths:
+        return set()
+    rel_map: Dict[str, Path] = {}
+    for p in paths:
+        try:
+            rel_map[p.relative_to(HERE).as_posix()] = p
+        except ValueError:
+            continue
+    if not rel_map:
+        return set()
+    try:
+        res = subprocess.run(
+            ["git", "check-ignore", "--stdin", "-z"],
+            cwd=HERE,
+            input="\0".join(rel_map.keys()) + "\0",
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode not in (0, 1):
+            return set()
+        ignored: Set[Path] = set()
+        for entry in res.stdout.split("\0"):
+            if entry and entry in rel_map:
+                ignored.add(rel_map[entry])
+        return ignored
+    except OSError:
+        return set()
+
+
+def discover_entries(platform_dir: Path) -> List[Tuple[str, Path, Path, Path]]:
     """
-    Recursively discover all files under platform_dir.
-    Returns a list of (source_path, dest_rel_path, repo_rel_path) tuples.
+    Recursively discover directory symlinks ('.dirlink') and individual files under platform_dir.
+    Returns a list of (entry_type, source_path, dest_rel_path, repo_rel_path) tuples
+    where entry_type is 'dir' or 'file'.
     """
-    results: List[Tuple[Path, Path, Path]] = []
+    raw_dirs: List[Tuple[Path, Path, Path]] = []
+    raw_files: List[Tuple[Path, Path, Path]] = []
     if not platform_dir.is_dir():
-        return results
+        return []
 
     for root, dirs, files in os.walk(platform_dir):
+        root_path = Path(root)
         # Prune ignored directories in-place
         dirs[:] = [d for d in dirs if not should_ignore(Path(d))]
 
+        if root_path != platform_dir and (root_path / DIRLINK_MARKER).is_file():
+            repo_rel_path = root_path.relative_to(platform_dir)
+            dest_rel_path = map_dest_rel_path(repo_rel_path)
+            raw_dirs.append((root_path, dest_rel_path, repo_rel_path))
+            dirs[:] = []
+            continue
+
         for file_name in files:
-            file_path = Path(root) / file_name
+            file_path = root_path / file_name
             if not should_ignore(file_path):
                 repo_rel_path = file_path.relative_to(platform_dir)
                 dest_rel_path = map_dest_rel_path(repo_rel_path)
-                results.append((file_path, dest_rel_path, repo_rel_path))
+                raw_files.append((file_path, dest_rel_path, repo_rel_path))
 
-    # Sort files for deterministic execution order
-    results.sort(key=lambda item: str(item[1]))
+    ignored_files = get_git_ignored([f[0] for f in raw_files])
+
+    results: List[Tuple[str, Path, Path, Path]] = [
+        ("dir", src, dest_rel, repo_rel) for src, dest_rel, repo_rel in raw_dirs
+    ]
+    for src, dest_rel, repo_rel in raw_files:
+        if src not in ignored_files:
+            results.append(("file", src, dest_rel, repo_rel))
+
+    # Sort entries for deterministic execution order
+    results.sort(key=lambda item: str(item[2]))
     return results
 
 
@@ -137,6 +193,72 @@ def check_link_status(src: Path, dest: Path) -> str:
             return "conflict"
         except OSError:
             return "conflict"
+
+    return "missing"
+
+
+def is_safe_dir_migration(src: Path, dest: Path) -> bool:
+    """
+    Return True if every entry inside real directory dest is already present in src
+    with identical content (or hard-linked / identical symlink target), so replacing
+    dest with a symlink to src cannot lose any data.
+    """
+    for root, dirs, files in os.walk(dest):
+        root_path = Path(root)
+        for name in files + dirs:
+            d_item = root_path / name
+            rel = d_item.relative_to(dest)
+            s_item = src / rel
+
+            if d_item.is_symlink():
+                if not s_item.is_symlink():
+                    return False
+                try:
+                    if os.readlink(d_item) != os.readlink(s_item) and d_item.resolve() != s_item.resolve():
+                        return False
+                except OSError:
+                    return False
+            elif d_item.is_dir():
+                if not s_item.is_dir() and any(d_item.iterdir()):
+                    return False
+            else:
+                if not s_item.is_file() or s_item.is_symlink():
+                    return False
+                try:
+                    if os.path.samestat(s_item.stat(), d_item.stat()):
+                        continue
+                    if not filecmp.cmp(s_item, d_item, shallow=False):
+                        return False
+                except OSError:
+                    return False
+    return True
+
+
+def check_dir_link_status(src: Path, dest: Path) -> str:
+    """
+    Check the current status of a directory symlink destination relative to src.
+
+    Returns:
+        'dir_symlinked': dest is a symlink pointing to src
+        'broken_link': dest is a broken symlink
+        'migratable_dir': dest is a real directory whose contents all match src
+        'conflict': dest exists and differs from src
+        'missing': dest does not exist
+    """
+    if dest.is_symlink():
+        try:
+            if not dest.exists():
+                return "broken_link"
+            if dest.resolve() == src.resolve():
+                return "dir_symlinked"
+            return "conflict"
+        except OSError:
+            return "broken_link"
+
+    if dest.exists():
+        if dest.is_dir() and is_safe_dir_migration(src, dest):
+            return "migratable_dir"
+        return "conflict"
 
     return "missing"
 
@@ -315,6 +437,68 @@ def link_file(
             return "ERROR", f"Failed hardlink ({err}) and symlink fallback ({sym_err}) for {dest}"
 
 
+def link_dir(
+    src: Path,
+    dest: Path,
+    force: bool,
+    backup: bool,
+    dry_run: bool,
+    verbose: bool,
+) -> Tuple[str, str]:
+    """
+    Install a directory as a symbolic link to src.
+
+    Returns:
+        (action, message) where action is one of:
+        'DIR_SYMLINK', 'UP_TO_DATE', 'CONFLICT', 'ERROR', 'DRY_RUN'
+    """
+    status = check_dir_link_status(src, dest)
+
+    if status == "dir_symlinked":
+        return "UP_TO_DATE", f"Already directory-symlinked: {dest}"
+
+    if status == "migratable_dir":
+        if dry_run:
+            return "DRY_RUN", f"[dry-run] Would migrate directory to symlink: {dest} -> {src}"
+        try:
+            shutil.rmtree(dest)
+            dest.symlink_to(src.resolve())
+            return "DIR_SYMLINK", f"Migrated directory to symlink: {dest} -> {src}"
+        except OSError as e:
+            return "ERROR", f"Failed migrating directory {dest}: {e}"
+
+    if status == "broken_link":
+        if not dry_run:
+            dest.unlink()
+
+    if status == "conflict":
+        if backup:
+            backup_path(dest, dry_run)
+        elif force:
+            if not dry_run:
+                if dest.is_dir() and not dest.is_symlink():
+                    shutil.rmtree(dest)
+                else:
+                    dest.unlink()
+        else:
+            return "CONFLICT", f"Target directory exists and has unmerged files: {dest} (use --force or --backup)"
+
+    try:
+        if not clean_parent_symlinks(dest, HERE, force, dry_run):
+            return "CONFLICT", f"Parent directory is an external symlink for {dest} (use --force)"
+    except Exception as e:
+        return "ERROR", f"Failed preparing parent directories for {dest}: {e}"
+
+    if dry_run:
+        return "DRY_RUN", f"[dry-run] Would symlink directory: {dest} -> {src}"
+
+    try:
+        dest.symlink_to(src.resolve())
+        return "DIR_SYMLINK", f"Symlinked directory: {dest} -> {src}"
+    except OSError as e:
+        return "ERROR", f"Failed creating directory symlink {dest}: {e}"
+
+
 def setup_git_config(home_dir: Path, dry_run: bool, verbose: bool) -> None:
     """Configure global git ignore if .gitignore_global is installed."""
     gitig = home_dir / ".gitignore_global"
@@ -359,8 +543,9 @@ Naming Convention:
   map to their hidden counterpart in $HOME (e.g. .config/, .tmux.conf).
 
 Linking Strategy:
-  Uses hard links whenever supported by the filesystem, with automatic
-  fallback to symbolic links (e.g. across partitions/filesystems).
+  Directories containing a '.dirlink' marker file are symlinked as a whole.
+  Individual files use hard links whenever supported by the filesystem,
+  with automatic fallback to symbolic links (e.g. across filesystems).
 """,
     )
 
@@ -460,22 +645,28 @@ Linking Strategy:
         print(f"Link mode: {'Symlink only' if args.symlink_only else 'Hard link (fallback to symlink)'}")
         print("-" * 60)
 
-    # Discover files: (platform_name, src_path, dest_rel_path, repo_rel_path)
-    all_files: List[Tuple[str, Path, Path, Path]] = []
+    # Discover entries: (platform_name, entry_type, src_path, dest_rel_path, repo_rel_path)
+    all_entries: List[Tuple[str, str, Path, Path, Path]] = []
     for platform_name in active_platforms:
         p_dir = HERE / platform_name
-        for src_path, dest_rel_path, repo_rel_path in discover_files(p_dir):
-            all_files.append((platform_name, src_path, dest_rel_path, repo_rel_path))
+        for entry_type, src_path, dest_rel_path, repo_rel_path in discover_entries(p_dir):
+            all_entries.append((platform_name, entry_type, src_path, dest_rel_path, repo_rel_path))
 
     if args.list:
-        print(f"Found {len(all_files)} dotfile(s):")
-        for p_name, src, dest_rel, repo_rel in all_files:
+        print(f"Found {len(all_entries)} dotfile target(s):")
+        for p_name, entry_type, src, dest_rel, repo_rel in all_entries:
             target = args.dest / dest_rel
-            status = check_link_status(src, target)
-            print(f"  [{p_name:6}] {p_name}/{repo_rel} -> {target} ({status})")
+            status = (
+                check_dir_link_status(src, target)
+                if entry_type == "dir"
+                else check_link_status(src, target)
+            )
+            suffix = "/" if entry_type == "dir" else ""
+            print(f"  [{p_name:6}][{entry_type:4}] {p_name}/{repo_rel}{suffix} -> {target}{suffix} ({status})")
         return 0
 
     counts: Dict[str, int] = {
+        "DIR_SYMLINK": 0,
         "HARDLINK": 0,
         "SYMLINK": 0,
         "FALLBACK_SYMLINK": 0,
@@ -485,21 +676,31 @@ Linking Strategy:
         "DRY_RUN": 0,
     }
 
-    for p_name, src_path, dest_rel_path, repo_rel_path in all_files:
+    for p_name, entry_type, src_path, dest_rel_path, repo_rel_path in all_entries:
         dest_path = args.dest / dest_rel_path
-        action, msg = link_file(
-            src=src_path,
-            dest=dest_path,
-            symlink_only=args.symlink_only,
-            force=args.force,
-            backup=args.backup,
-            dry_run=args.dry_run,
-            verbose=args.verbose,
-        )
+        if entry_type == "dir":
+            action, msg = link_dir(
+                src=src_path,
+                dest=dest_path,
+                force=args.force,
+                backup=args.backup,
+                dry_run=args.dry_run,
+                verbose=args.verbose,
+            )
+        else:
+            action, msg = link_file(
+                src=src_path,
+                dest=dest_path,
+                symlink_only=args.symlink_only,
+                force=args.force,
+                backup=args.backup,
+                dry_run=args.dry_run,
+                verbose=args.verbose,
+            )
 
         counts[action] = counts.get(action, 0) + 1
 
-        if action in {"HARDLINK", "SYMLINK", "FALLBACK_SYMLINK"}:
+        if action in {"DIR_SYMLINK", "HARDLINK", "SYMLINK", "FALLBACK_SYMLINK"}:
             if not args.quiet:
                 print(f"[{action}] {msg}")
         elif action == "DRY_RUN":
@@ -521,7 +722,8 @@ Linking Strategy:
     if not args.quiet:
         print("-" * 60)
         summary = (
-            f"Done! Hard-linked: {counts['HARDLINK']}, "
+            f"Done! Dir-symlinked: {counts['DIR_SYMLINK']}, "
+            f"Hard-linked: {counts['HARDLINK']}, "
             f"Symlinked: {counts['SYMLINK'] + counts['FALLBACK_SYMLINK']}, "
             f"Up-to-date: {counts['UP_TO_DATE']}, "
             f"Conflicts: {counts['CONFLICT']}, "

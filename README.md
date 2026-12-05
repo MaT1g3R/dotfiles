@@ -63,7 +63,7 @@ dotfiles/
 
 Any file placed under `common/`, `linux/`, or `macos/` automatically maps to the corresponding relative path under `$HOME`, replacing `dot-` prefixes with `.`.
 
-Files are linked using hard links by default when on the same filesystem (saving inodes and keeping edits in sync), automatically falling back to symbolic links across filesystems or partitions.
+Directories containing a `.dirlink` marker file are symlinked as a whole directory instead of linking individual files inside them (useful for self-contained multi-file config directories like `nvim/`, `fish/`, `fonts/`, `konsole/`, or custom Herdr mods). Individual files are linked using hard links by default when on the same filesystem, automatically falling back to symbolic links across filesystems or partitions.
 
 # Credits and software used
 
